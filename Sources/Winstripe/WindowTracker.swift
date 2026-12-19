@@ -96,8 +96,12 @@ final class WindowTracker {
                 // Dock, so a minimized AXWindow counts regardless of subrole.
                 let minimized = Self.boolAttribute(window, kAXMinimizedAttribute as String)
                 let standard = Self.stringAttribute(window, kAXSubroleAttribute as String) == kAXStandardWindowSubrole as String
-                let tracked = standard || (minimized && Self.stringAttribute(window, kAXRoleAttribute as String) == kAXWindowRole as String)
                 let isFullscreen = !minimized && Self.boolAttribute(window, "AXFullScreen")
+                // Fullscreen-flagged windows stay tracked too: Electron apps
+                // (Discord) flag a maximised desktop window as fullscreen and
+                // may not report a standard subrole, and the clamp needs the
+                // element to resize it above the bar.
+                let tracked = standard || isFullscreen || (minimized && Self.stringAttribute(window, kAXRoleAttribute as String) == kAXWindowRole as String)
                 guard tracked || isFullscreen else { return nil }
                 let title = Self.stringAttribute(window, kAXTitleAttribute as String).flatMap { $0.isEmpty ? nil : $0 }
                     ?? app.localizedName ?? "Window"
