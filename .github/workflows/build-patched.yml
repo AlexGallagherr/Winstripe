@@ -1,0 +1,57 @@
+name: Build patched Winstripe
+
+# Builds the lock patch on a macOS runner and publishes the zipped app as a
+# prerelease asset, so it can be downloaded without signing in.
+on:
+  push:
+    branches: [lock-patch]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # An Xcode that still accepts the project's macOS 11.0 deployment target.
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build and zip
+        run: |
+          ZIP="$(scripts/package-release.sh | tail -n 1)"
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          ls -lh "$ZIP"
+
+      - name: Run fullscreen and clamp self-test
+        run: |
+          BIN="build/release/DerivedData/Build/Products/Release/Winstripe.app/Contents/MacOS/Winstripe"
+          "$BIN" --fullscreen-selftest
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Winstripe-patched
+          path: ${{ env.ZIP }}
+          if-no-files-found: error
+
+      - name: Publish prerelease with the app zip
+        run: |
+          NOTES="Patched build: with the taskbar at the bottom, Lock on and Auto-hide off, the bar stays visible over fullscreen and maximised windows stop above the bar instead of sliding underneath. Auto-hide on keeps the original behaviour.
+
+          This build is ad-hoc signed and not notarized. If macOS blocks it, move Winstripe.app to Applications and run: xattr -dr com.apple.quarantine /Applications/Winstripe.app
+
+          Accessibility permission may need re-granting for this build: System Settings, Privacy and Security, Accessibility, enable Winstripe. It is required for window clamping and reliably raising windows."
+          if gh release view lock-patch-build >/dev/null 2>&1; then
+            gh release upload lock-patch-build "$ZIP" --clobber
+            gh release edit lock-patch-build --notes "$NOTES" --prerelease
+          else
+            gh release create lock-patch-build "$ZIP" --target "$GITHUB_SHA" \
+              --title "Winstripe lock patch build" --notes "$NOTES" --prerelease
+          fi
