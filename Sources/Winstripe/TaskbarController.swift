@@ -748,12 +748,18 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         }
         let bounds = CGDisplayBounds(info.id)
         let barHeight = TaskbarView.thickness(for: s)
-        // Only a real fullscreen/covered Space exempts AXFullScreen windows.
-        // Electron apps (Discord) flag a maximised desktop window as
-        // fullscreen too; on a desktop Space it still clamps above the bar.
-        let fullscreenIDs: Set<CGWindowID> = fullscreenReveal.isFullscreen
-            ? Set(windowTracker.fullscreenWindows.values.flatMap { $0.keys })
-            : []
+        // Only a native fullscreen Space exempts AXFullScreen windows.
+        // A covered desktop Space is just a maximised window matching the
+        // display bounds, which is exactly what Electron apps (Discord)
+        // report while flagging themselves AXFullScreen; exempting covered
+        // would skip Discord whenever it is frontmost. Borderless fullscreen
+        // apps that refuse the resize hit the loop guard below.
+        let fullscreenIDs: Set<CGWindowID>
+        if case .fullscreen = fullscreenReveal.space {
+            fullscreenIDs = Set(windowTracker.fullscreenWindows.values.flatMap { $0.keys })
+        } else {
+            fullscreenIDs = []
+        }
         let now = Date()
         clampRecords = clampRecords.filter { now.timeIntervalSince($0.value.lastAttempt) < 120 }
         for (pid, windows) in trackedWindows where pid != getpid() {
