@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Carbon
 import SwiftUI
 
@@ -92,6 +93,16 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     private var orbButton: RetroButton?
     private let windowTracker = WindowTracker()
     private var trackedWindows: [pid_t: [WindowEntry]] = [:]
+    /// Loop guard for window clamping: what we last applied to a window, how
+    /// often it snapped back, and when to stop fighting it until.
+    private struct ClampRecord {
+        var appliedFrame: CGRect
+        var attempts: Int
+        var lastAttempt: Date
+        var cooldownUntil: Date
+    }
+    private var clampRecords: [CGWindowID: ClampRecord] = [:]
+    private var windowClampGeneration = 0
     private var focusedWindowID: CGWindowID?
     private let windowPreview = WindowPreviewController()
     private let themeWatcher = ThemeHotReloadCore()
@@ -227,6 +238,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
             self?.focusedWindowID = focused
             self?.updateFullscreenVisibility()
             self?.refreshApps()
+            self?.scheduleWindowClamp()
         }
         if !fullscreenReveal.isHidden { panel.orderFrontRegardless() }
         debugLog("Winstripe started")
@@ -303,6 +315,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     private func applySettings() {
         guard !isStopped else { return }
         let s = store.current
+        syncFullscreenVisibilityPolicy()
         #if DEBUG
         if let override = ThemeLoader.debugThemeDirectory {
             themeWatcher.watch(directories: [ThemePaths.userThemesDirectory, override], themeID: s.activeThemeID)
@@ -331,6 +344,12 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         view.reload()
         prewarmAeroIconColors()
         updateOrbPanel()
+        // Locking (or turning Auto-hide off) while a fullscreen app is up must
+        // bring the bar back without waiting for a Space change.
+        if !fullscreenReveal.isHidden, !desktopBarHidden, !SnapshotFixture.isActive, NSApp.isRunning {
+            panel.orderFrontRegardless()
+        }
+        scheduleWindowClamp()
         if SnapshotFixture.isActive {
             panel.display()
         } else {
@@ -502,10 +521,12 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         }
         windowTracker.refreshSoon()
         refreshApps()
+        scheduleWindowClamp()
     }
 
     @objc private func settingsChanged() {
         debugLog("Settings changed: \(store.current)")
+        syncFullscreenVisibilityPolicy()
         windowPreview.hide()
         startMenu.close()
         let themeChanged = store.current.activeThemeID != appliedThemeID
@@ -589,6 +610,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     func stop() {
         guard !isStopped else { return }
         isStopped = true
+        windowClampGeneration += 1
         timers.forEach { $0.invalidate() }
         timers.removeAll()
         clockTimer?.invalidate()
@@ -645,6 +667,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     private func updateFullscreenVisibility() {
         guard !isStopped else { return }
         guard let display = targetScreenInfo()?.id, panelStorage != nil else { return }
+        syncFullscreenVisibilityPolicy()
         let previous = fullscreenReveal.space
         let space = FullscreenDetector.taskbarSpace(
             native: FullscreenDetector.activeSpace(on: display), display: display, bounds: CGDisplayBounds(display),
@@ -661,6 +684,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         trackedMenu?.cancelTracking()
         lastInside = Date()
         applySpaceVisibility()
+        scheduleWindowClamp()
     }
 
     private func applySpaceVisibility() {
@@ -673,6 +697,124 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
             if desktopBarHidden { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
             updateOrbPanel()
         }
+    }
+
+    /// Locked with Auto-hide off means always visible, fullscreen included.
+    /// Syncing here (settings, fullscreen checks, mouse polling) makes toggling
+    /// Lock or Auto-hide while a fullscreen app is up take effect immediately.
+    private func syncFullscreenVisibilityPolicy() {
+        let alwaysVisible = store.current.locked && !store.current.autoHide
+        guard fullscreenReveal.alwaysVisible != alwaysVisible else { return }
+        let wasHidden = fullscreenReveal.isHidden
+        fullscreenReveal.alwaysVisible = alwaysVisible
+        guard wasHidden, !fullscreenReveal.isHidden, panelStorage != nil,
+              !desktopBarHidden, !SnapshotFixture.isActive else { return }
+        panel.setFrame(frame(hidden: false), display: false)
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        updateOrbPanel()
+    }
+
+    // MARK: Window clamping
+
+    /// Debounced entry point: window, settings, Space and screen changes all
+    /// funnel here, and the clamp itself re-triggers window tracking, so the
+    /// generation counter collapses bursts into one pass.
+    private func scheduleWindowClamp() {
+        guard !isStopped, !SnapshotFixture.isActive else { return }
+        windowClampGeneration += 1
+        let generation = windowClampGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, generation == self.windowClampGeneration else { return }
+                self.clampWindowsAboveBar()
+            }
+        }
+    }
+
+    /// macOS reserves no screen strip for a third-party bar, so a locked bottom
+    /// bar keeps normal windows clear of itself through Accessibility instead:
+    /// maximised windows shrink, smaller windows dragged under it move up.
+    private func clampWindowsAboveBar() {
+        let s = store.current
+        guard !isStopped, s.edge == .bottom, s.locked, !s.autoHide,
+              !fullscreenReveal.isHidden, !desktopBarHidden,
+              AXIsProcessTrusted(), panelStorage != nil, panel.isVisible,
+              let info = targetScreenInfo() else { return }
+        // Never fight a drag or resize in progress; retry once it settles.
+        if NSEvent.pressedMouseButtons != 0 {
+            scheduleWindowClamp()
+            return
+        }
+        let bounds = CGDisplayBounds(info.id)
+        let barHeight = TaskbarView.thickness(for: s)
+        let fullscreenIDs = Set(windowTracker.fullscreenWindows.values.flatMap { $0.keys })
+        let now = Date()
+        clampRecords = clampRecords.filter { now.timeIntervalSince($0.value.lastAttempt) < 120 }
+        for (pid, windows) in trackedWindows where pid != getpid() {
+            for window in windows where !window.minimized && !fullscreenIDs.contains(window.id) {
+                guard let element = window.element else { continue }
+                // Tracked frames can be a beat stale; decide on the live frame.
+                let frame = Self.axFrame(element) ?? window.frame
+                // A window filling the whole display is fullscreen or borderless
+                // fullscreen: the bar overlays it, it is never resized.
+                guard abs(frame.minX - bounds.minX) > 0.5 || abs(frame.minY - bounds.minY) > 0.5
+                        || abs(frame.width - bounds.width) > 0.5 || abs(frame.height - bounds.height) > 0.5,
+                      let target = WindowClamp.targetFrame(window: frame, displayBounds: bounds,
+                                                           barHeight: barHeight) else { continue }
+                if var record = clampRecords[window.id] {
+                    if now < record.cooldownUntil { continue }
+                    // Still overlapping soon after our last adjustment means the
+                    // app snapped back or refused; give up after a few tries.
+                    record.attempts = now.timeIntervalSince(record.lastAttempt) < 2 ? record.attempts + 1 : 1
+                    if record.attempts > 3 {
+                        record.attempts = 0
+                        record.cooldownUntil = now.addingTimeInterval(60)
+                        record.lastAttempt = now
+                        clampRecords[window.id] = record
+                        debugLog("CLAMP giving up on window \(window.id) for 60s")
+                        continue
+                    }
+                    record.appliedFrame = target
+                    record.lastAttempt = now
+                    clampRecords[window.id] = record
+                } else {
+                    clampRecords[window.id] = ClampRecord(appliedFrame: target, attempts: 1,
+                                                          lastAttempt: now, cooldownUntil: .distantPast)
+                }
+                applyClamp(target, from: frame, to: element)
+                debugLog("CLAMP window \(window.id) \(frame) -> \(target)")
+            }
+        }
+    }
+
+    private func applyClamp(_ target: CGRect, from frame: CGRect, to element: AXUIElement) {
+        if target.size != frame.size {
+            var size = target.size
+            if let value = AXValueCreate(.cgSize, &size) {
+                _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
+            }
+        }
+        if target.origin != frame.origin {
+            var origin = target.origin
+            if let value = AXValueCreate(.cgPoint, &origin) {
+                _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
+            }
+        }
+    }
+
+    private static func axFrame(_ element: AXUIElement) -> CGRect? {
+        var position: CFTypeRef?
+        var size: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &position) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &size) == .success,
+              let p = position, let s = size,
+              CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero
+        var dimensions = CGSize.zero
+        guard AXValueGetValue(unsafeBitCast(p, to: AXValue.self), .cgPoint, &point),
+              AXValueGetValue(unsafeBitCast(s, to: AXValue.self), .cgSize, &dimensions) else { return nil }
+        return CGRect(origin: point, size: dimensions)
     }
 
     @objc private func didWake() {
@@ -730,6 +872,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     /// Auto-hide: slide away when the mouse leaves, slide back when it touches the screen edge.
     @objc private func pollMouse() {
         let s = store.current
+        syncFullscreenVisibilityPolicy()
         guard fullscreenReveal.needsMousePolling(autoHide: s.autoHide, showPreviews: s.showWindowPreviews) else { return }
         let mouse = NSEvent.mouseLocation
         if fullscreenReveal.isFullscreen {

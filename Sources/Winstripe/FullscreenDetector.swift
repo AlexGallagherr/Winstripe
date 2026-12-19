@@ -85,13 +85,16 @@ struct FullscreenTaskbarReveal {
     private(set) var space = TaskbarSpace.desktop
     private var lastInside: TimeInterval?
     private var missingSince: TimeInterval?
+    /// Locked with Auto-hide off: the bar stays up over fullscreen and
+    /// full-screen-sized windows instead of hiding until the edge is touched.
+    var alwaysVisible = false
     var isFullscreen: Bool { space != .desktop }
-    var isHidden: Bool { isFullscreen && lastInside == nil }
+    var isHidden: Bool { isFullscreen && !alwaysVisible && lastInside == nil }
 
     func desktopBarHidden(autoHidden: Bool) -> Bool { !isFullscreen && autoHidden }
 
     func needsMousePolling(autoHide: Bool, showPreviews: Bool) -> Bool {
-        isFullscreen || autoHide || showPreviews
+        (isFullscreen && !alwaysVisible) || autoHide || showPreviews
     }
 
     mutating func observe(_ observation: TaskbarSpace?, display: CGDirectDisplayID, now: TimeInterval) {
@@ -116,7 +119,9 @@ struct FullscreenTaskbarReveal {
 
     mutating func poll(mouse: NSPoint, screens: [ScreenInfo], edge: TaskbarEdge, interacting: Bool,
                        now: TimeInterval) {
-        guard let display = space.display else { return }
+        // Keep lastInside untouched while always visible, so turning the
+        // setting off in fullscreen hides again until the edge is touched.
+        guard !alwaysVisible, let display = space.display else { return }
         if (!isHidden && interacting) || Self.atEdge(mouse, of: display, screens: screens, edge: edge) {
             lastInside = now
         } else if let lastInside, now - lastInside >= 0.8 {
@@ -138,6 +143,35 @@ struct FullscreenTaskbarReveal {
         case .left:   return mouse.x <= hit.frame.minX + 2
         case .right:  return mouse.x >= hit.frame.maxX - 2
         }
+    }
+}
+
+/// Pure geometry for keeping normal windows above a locked bottom taskbar.
+/// All frames are AX/CG frames: global, top-left origin, y growing downwards,
+/// the same space as `CGDisplayBounds` and the tracked `WindowEntry.frame`.
+enum WindowClamp {
+    /// The frame `window` should move/resize to so its bottom edge stops at the
+    /// taskbar's top edge on `displayBounds`, or nil when it needs no change:
+    /// already above the bar, centred on another display, or too short to shrink.
+    static func targetFrame(window: CGRect, displayBounds: CGRect, barHeight: CGFloat) -> CGRect? {
+        guard barHeight > 0, window.width > 0, window.height > 0, !displayBounds.isEmpty else { return nil }
+        // Only the display the window is centred on owns it, so bars on other
+        // displays never fight over a straddling window.
+        guard window.midX >= displayBounds.minX, window.midX <= displayBounds.maxX,
+              !window.intersection(displayBounds).isNull else { return nil }
+        let limit = displayBounds.maxY - barHeight
+        guard window.maxY > limit + 0.5 else { return nil }
+        let availableHeight = limit - displayBounds.minY
+        // Anchored near the top of the screen (maximised/zoomed) or too tall to
+        // lift clear: shrink the height, keeping the top edge where it is.
+        // Anything smaller was dragged under the bar: move it up whole instead
+        // of crushing it.
+        if window.minY <= displayBounds.minY + 80 || window.height >= availableHeight {
+            let height = limit - window.minY
+            guard height >= 100 else { return nil }
+            return CGRect(x: window.minX, y: window.minY, width: window.width, height: height)
+        }
+        return window.offsetBy(dx: 0, dy: limit - window.maxY)
     }
 }
 
@@ -259,6 +293,44 @@ enum FullscreenSelfTest {
         check(state.space == covered, "transient failure preserves coverage")
         state.observe(missing, display: display.id, now: 7)
         check(state.space == .desktop, "persistent failure releases bar")
+
+        // Locked + Auto-hide off: always visible over fullscreen and covered
+        // windows, no edge polling needed, and hiding resumes when it turns off.
+        for observation in [split, covered] {
+            var locked = FullscreenTaskbarReveal()
+            locked.alwaysVisible = true
+            locked.observe(observation, display: display.id, now: 0)
+            check(!locked.isHidden, "locked bar stays visible in fullscreen")
+            locked.poll(mouse: middle, screens: [display], edge: .bottom, interacting: false, now: 10)
+            check(!locked.isHidden, "locked bar ignores mouse leaving")
+            check(!locked.needsMousePolling(autoHide: false, showPreviews: false),
+                  "locked bar needs no edge polling")
+            check(locked.needsMousePolling(autoHide: false, showPreviews: true),
+                  "previews still poll while locked")
+            locked.alwaysVisible = false
+            check(locked.isHidden, "unlocking in fullscreen hides until the edge is touched")
+        }
+
+        // Window clamp geometry, in AX/CG top-left-origin coordinates.
+        let clampDisplay = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        func clamp(_ window: CGRect) -> CGRect? {
+            WindowClamp.targetFrame(window: window, displayBounds: clampDisplay, barHeight: 40)
+        }
+        check(clamp(CGRect(x: 0, y: 25, width: 1440, height: 875)) == CGRect(x: 0, y: 25, width: 1440, height: 835),
+              "maximised window shrinks to stop above the bar")
+        check(clamp(CGRect(x: 100, y: 500, width: 800, height: 600)) == CGRect(x: 100, y: 260, width: 800, height: 600),
+              "small window dragged under the bar moves up whole")
+        check(clamp(CGRect(x: 100, y: 100, width: 800, height: 600)) == nil,
+              "window already above the bar is untouched")
+        check(clamp(CGRect(x: 0, y: 25, width: 1440, height: 835)) == nil,
+              "window ending exactly at the bar is untouched")
+        check(clamp(CGRect(x: 1500, y: 25, width: 800, height: 875)) == nil,
+              "window centred on another display is untouched")
+        let stackedDisplay = CGRect(x: -800, y: -600, width: 800, height: 600)
+        check(WindowClamp.targetFrame(window: CGRect(x: -800, y: -575, width: 800, height: 575),
+                                      displayBounds: stackedDisplay, barHeight: 40)
+                == CGRect(x: -800, y: -575, width: 800, height: 535),
+              "maximised window on a stacked display shrinks in CG coordinates")
         print(failures == 0 ? "PASS fullscreen-selftest" : "FAIL fullscreen-selftest")
         return failures == 0 ? 0 : 1
     }

@@ -154,8 +154,12 @@ final class WindowTracker {
         }
         guard let observer = observers[pid] else { return }
         for window in windows {
+            // Moved/resized feed the bottom-bar window clamp; refreshSoon
+            // coalesces the burst a drag produces, and the clamp defers
+            // while the mouse is down.
             for notification in [kAXTitleChangedNotification, kAXWindowMiniaturizedNotification,
-                                 kAXWindowDeminiaturizedNotification, kAXFocusedWindowChangedNotification] {
+                                 kAXWindowDeminiaturizedNotification, kAXFocusedWindowChangedNotification,
+                                 kAXMovedNotification, kAXResizedNotification] {
                 AXObserverAddNotification(observer, window, notification as CFString, nil)
             }
         }
