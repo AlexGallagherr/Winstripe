@@ -756,11 +756,11 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
                 guard let element = window.element else { continue }
                 // Tracked frames can be a beat stale; decide on the live frame.
                 let frame = Self.axFrame(element) ?? window.frame
-                // A window filling the whole display is fullscreen or borderless
-                // fullscreen: the bar overlays it, it is never resized.
-                guard abs(frame.minX - bounds.minX) > 0.5 || abs(frame.minY - bounds.minY) > 0.5
-                        || abs(frame.width - bounds.width) > 0.5 || abs(frame.height - bounds.height) > 0.5,
-                      let target = WindowClamp.targetFrame(window: frame, displayBounds: bounds,
+                // Native fullscreen windows are already excluded above. A normal
+                // window maximised to the exact display size still clamps: that
+                // is the common case this exists for. Borderless fullscreen apps
+                // that refuse the resize hit the loop guard and are left alone.
+                guard let target = WindowClamp.targetFrame(window: frame, displayBounds: bounds,
                                                            barHeight: barHeight) else { continue }
                 if var record = clampRecords[window.id] {
                     if now < record.cooldownUntil { continue }
