@@ -748,7 +748,12 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         }
         let bounds = CGDisplayBounds(info.id)
         let barHeight = TaskbarView.thickness(for: s)
-        let fullscreenIDs = Set(windowTracker.fullscreenWindows.values.flatMap { $0.keys })
+        // Only a real fullscreen/covered Space exempts AXFullScreen windows.
+        // Electron apps (Discord) flag a maximised desktop window as
+        // fullscreen too; on a desktop Space it still clamps above the bar.
+        let fullscreenIDs: Set<CGWindowID> = fullscreenReveal.isFullscreen
+            ? Set(windowTracker.fullscreenWindows.values.flatMap { $0.keys })
+            : []
         let now = Date()
         clampRecords = clampRecords.filter { now.timeIntervalSince($0.value.lastAttempt) < 120 }
         for (pid, windows) in trackedWindows where pid != getpid() {
@@ -789,6 +794,9 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     }
 
     private func applyClamp(_ target: CGRect, from frame: CGRect, to element: AXUIElement) {
+        // Electron windows flagged AXFullScreen on a desktop Space refuse
+        // resizing until the flag clears; harmless no-op elsewhere.
+        _ = AXUIElementSetAttributeValue(element, "AXFullScreen" as CFString, kCFBooleanFalse)
         if target.size != frame.size {
             var size = target.size
             if let value = AXValueCreate(.cgSize, &size) {
