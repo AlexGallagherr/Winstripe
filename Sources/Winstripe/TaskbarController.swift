@@ -107,6 +107,12 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     private let windowPreview = WindowPreviewController()
     private let themeWatcher = ThemeHotReloadCore()
 
+    /// Discord refuses Accessibility resizing, so the bar hides while it is
+    /// frontmost instead of overlapping its bottom edge.
+    var discordIsFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.hnc.Discord"
+    }
+
     var isBarMenuOpen: Bool {
         startMenu.isOpen || windowPreview.isVisible || viewStorage?.tray.isOverflowPanelOpen == true ||
             trackedMenu != nil || NSApp.modalWindow != nil
@@ -240,7 +246,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
             self?.refreshApps()
             self?.scheduleWindowClamp()
         }
-        if !fullscreenReveal.isHidden { panel.orderFrontRegardless() }
+        if !fullscreenReveal.isHidden, !discordIsFrontmost { panel.orderFrontRegardless() }
         debugLog("Winstripe started")
     }
 
@@ -346,7 +352,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         updateOrbPanel()
         // Locking (or turning Auto-hide off) while a fullscreen app is up must
         // bring the bar back without waiting for a Space change.
-        if !fullscreenReveal.isHidden, !desktopBarHidden, !SnapshotFixture.isActive, NSApp.isRunning {
+        if !fullscreenReveal.isHidden, !desktopBarHidden, !discordIsFrontmost, !SnapshotFixture.isActive, NSApp.isRunning {
             panel.orderFrontRegardless()
         }
         scheduleWindowClamp()
@@ -433,7 +439,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         orbPanel?.level = NSWindow.Level(rawValue: (startMenu.isOpen ? NSWindow.Level.popUpMenu.rawValue : panel.level.rawValue) + 1)
         orbPanel?.setFrame(orbFrame(bar: panel.frame), display: true)
         orbPanel?.alphaValue = desktopBarHidden ? 0 : 1
-        if desktopBarHidden { orbPanel?.orderOut(nil) } else { orbPanel?.orderFrontRegardless() }
+        if desktopBarHidden || discordIsFrontmost { orbPanel?.orderOut(nil) } else { orbPanel?.orderFrontRegardless() }
     }
 
     private func refreshApps(force: Bool = false) {
@@ -518,6 +524,14 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
             scheduleFullscreenChecks()
         } else if note.name == NSWorkspace.didActivateApplicationNotification {
             updateFullscreenVisibility()
+            if discordIsFrontmost {
+                windowPreview.hide()
+                if startMenu.isOpen { startMenu.close() }
+                panel.orderOut(nil)
+                orbPanel?.orderOut(nil)
+            } else {
+                applySpaceVisibility()
+            }
         }
         windowTracker.refreshSoon()
         refreshApps()
@@ -587,7 +601,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         if info != nil { lastScreenSignature = info }
         scheduleFullscreenChecks()
         applySettings()
-        if info != nil, !fullscreenReveal.isHidden, !desktopBarHidden, !SnapshotFixture.isActive, NSApp.isRunning { panel.orderFrontRegardless() }
+        if info != nil, !fullscreenReveal.isHidden, !desktopBarHidden, !discordIsFrontmost, !SnapshotFixture.isActive, NSApp.isRunning { panel.orderFrontRegardless() }
         debugLog("SCREEN \(reason) id=\(info.map { String($0.id) } ?? "none") frame=\(info.map { NSStringFromRect($0.frame) } ?? "-") scale=\(info?.scale ?? 0) bar=\(NSStringFromRect(panel.frame))")
     }
 
@@ -688,7 +702,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     }
 
     private func applySpaceVisibility() {
-        if fullscreenReveal.isHidden {
+        if fullscreenReveal.isHidden || discordIsFrontmost {
             panel.orderOut(nil)
             orbPanel?.orderOut(nil)
         } else {
@@ -708,7 +722,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         let wasHidden = fullscreenReveal.isHidden
         fullscreenReveal.alwaysVisible = alwaysVisible
         guard wasHidden, !fullscreenReveal.isHidden, panelStorage != nil,
-              !desktopBarHidden, !SnapshotFixture.isActive else { return }
+              !desktopBarHidden, !discordIsFrontmost, !SnapshotFixture.isActive else { return }
         panel.setFrame(frame(hidden: false), display: false)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
@@ -793,27 +807,88 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
                     clampRecords[window.id] = ClampRecord(appliedFrame: target, attempts: 1,
                                                           lastAttempt: now, cooldownUntil: .distantPast)
                 }
-                applyClamp(target, from: frame, to: element)
+                applyClamp(target, from: frame, to: element, pid: pid, windowID: window.id)
                 debugLog("CLAMP window \(window.id) \(frame) -> \(target)")
             }
         }
     }
 
-    private func applyClamp(_ target: CGRect, from frame: CGRect, to element: AXUIElement) {
+    /// v6: Discord (Electron) ignored the v5 one-shot resize with no trace of
+    /// why. Enable Electron's manual accessibility tree first, clear the
+    /// fullscreen flag, set size/position/size, log every AX result to
+    /// /tmp/winstripe-clamp.log, then verify and retry with a delay: clearing
+    /// AXFullScreen and Electron relayout are both asynchronous, so an
+    /// immediate resize can be dropped and no moved/resized notification
+    /// ever arrives to retrigger the clamp.
+    private func applyClamp(_ target: CGRect, from frame: CGRect, to element: AXUIElement,
+                            pid: pid_t, windowID: CGWindowID, attempt: Int = 0) {
+        let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let wasFullscreen = Self.axBool(element, "AXFullScreen")
+        var sizeSettable = DarwinBoolean(false)
+        _ = AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &sizeSettable)
         // Electron windows flagged AXFullScreen on a desktop Space refuse
         // resizing until the flag clears; harmless no-op elsewhere.
-        _ = AXUIElementSetAttributeValue(element, "AXFullScreen" as CFString, kCFBooleanFalse)
+        let clearResult = AXUIElementSetAttributeValue(element, "AXFullScreen" as CFString, kCFBooleanFalse)
+        var sizeResult = AXError.success
+        var positionResult = AXError.success
         if target.size != frame.size {
             var size = target.size
             if let value = AXValueCreate(.cgSize, &size) {
-                _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
+                sizeResult = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
             }
         }
         if target.origin != frame.origin {
             var origin = target.origin
             if let value = AXValueCreate(.cgPoint, &origin) {
-                _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
+                positionResult = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
             }
+        }
+        // Some apps clamp the first size set against the old position;
+        // setting size again after position lands the target height.
+        if target.size != frame.size {
+            var size = target.size
+            if let value = AXValueCreate(.cgSize, &size) {
+                sizeResult = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
+            }
+        }
+        let after = Self.axFrame(element)
+        Self.clampLog("pid=\(pid) window=\(windowID) attempt=\(attempt) frame=\(frame) target=\(target) "
+            + "axFullScreen=\(wasFullscreen) sizeSettable=\(sizeSettable.boolValue) "
+            + "clear=\(clearResult.rawValue) size=\(sizeResult.rawValue) "
+            + "position=\(positionResult.rawValue) after=\(String(describing: after))")
+        guard attempt < 2 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isStopped, NSEvent.pressedMouseButtons == 0,
+                      let window = self.trackedWindows[pid]?.first(where: { $0.id == windowID }),
+                      let element = window.element,
+                      let current = Self.axFrame(element),
+                      current.maxY > target.maxY + 0.5 else { return }
+                self.applyClamp(target, from: current, to: element, pid: pid,
+                                windowID: windowID, attempt: attempt + 1)
+            }
+        }
+    }
+
+    private static func axBool(_ element: AXUIElement, _ attribute: String) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return false }
+        return (value as? NSNumber)?.boolValue ?? false
+    }
+
+    /// Always-on clamp trace, unlike debugLog: one failed run on a real Mac
+    /// must show whether the window was attempted, what AX returned, and
+    /// what frame resulted, instead of another blind rebuild.
+    private static func clampLog(_ message: String) {
+        let path = "/tmp/winstripe-clamp.log"
+        let line = "\(Date()) \(message)\n"
+        if let handle = FileHandle(forWritingAtPath: path) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(line.utf8))
+        } else {
+            try? line.write(toFile: path, atomically: true, encoding: .utf8)
         }
     }
 
@@ -939,7 +1014,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         lastInside = Date()
         let target = frame(hidden: hidden)
         let panel = self.panel
-        if !hidden {
+        if !hidden, !discordIsFrontmost {
             if !panel.isVisible { panel.orderFrontRegardless() }
             orbPanel?.orderFrontRegardless()
         }
