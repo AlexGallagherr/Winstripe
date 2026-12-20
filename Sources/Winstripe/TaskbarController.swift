@@ -522,6 +522,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         }
         if note.name == NSWorkspace.activeSpaceDidChangeNotification {
             scheduleFullscreenChecks()
+            healBarVisibility()
         } else if note.name == NSWorkspace.didActivateApplicationNotification {
             updateFullscreenVisibility()
             if discordIsFrontmost {
@@ -924,21 +925,29 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         view.reload()
     }
 
+    /// Self-heal visibility: hide only for Discord, otherwise locked with
+    /// Auto-hide off always shows, whatever Space/app switch path hid it.
+    /// Called on app/Space switches and from the 0.1s mouse poll, not just
+    /// the 5s status tick, so switching Discord -> Chrome restores the bar
+    /// immediately instead of up to 5 seconds later. Acts only on a
+    /// visibility mismatch, so the frequent calls are cheap no-ops.
+    private func healBarVisibility() {
+        guard panelStorage != nil, !SnapshotFixture.isActive else { return }
+        if discordIsFrontmost {
+            if panel.isVisible { panel.orderOut(nil) }
+            if orbPanel?.isVisible == true { orbPanel?.orderOut(nil) }
+        } else if store.current.locked, !store.current.autoHide, !desktopBarHidden,
+                  !fullscreenReveal.isHidden, !panel.isVisible {
+            panel.setFrame(frame(hidden: false), display: false)
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+            updateOrbPanel()
+        }
+    }
+
     @objc private func statusTick() {
         updateFullscreenVisibility()
-        // Self-heal visibility every tick: hide only for Discord, otherwise
-        // locked with Auto-hide off always shows, whatever Space/app switch
-        // path hid it.
-        if panelStorage != nil, !SnapshotFixture.isActive {
-            if discordIsFrontmost {
-                panel.orderOut(nil)
-                orbPanel?.orderOut(nil)
-            } else if store.current.locked, !store.current.autoHide, !desktopBarHidden {
-                panel.setFrame(frame(hidden: false), display: false)
-                panel.alphaValue = 1
-                if !panel.isVisible { panel.orderFrontRegardless() }
-            }
-        }
+        healBarVisibility()
         let s = store.current
         var needsReload = false
         let shouldFetchBadges = s.showBadges || s.collapseTrayIcons || !s.trayApps.isEmpty
@@ -975,6 +984,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     @objc private func pollMouse() {
         let s = store.current
         syncFullscreenVisibilityPolicy()
+        healBarVisibility()
         guard fullscreenReveal.needsMousePolling(autoHide: s.autoHide, showPreviews: s.showWindowPreviews) else { return }
         let mouse = NSEvent.mouseLocation
         if fullscreenReveal.isFullscreen {
