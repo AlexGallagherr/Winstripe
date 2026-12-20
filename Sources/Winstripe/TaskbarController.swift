@@ -232,7 +232,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         scheduleClock()
         addTimer(interval: 0.1, selector: #selector(pollMouse))
         // Badges / input source / tray state; app and window changes are event-driven.
-        addTimer(interval: 5, selector: #selector(statusTick))
+        addTimer(interval: 15, selector: #selector(statusTick))
 
         statusTick()
         applySettings()

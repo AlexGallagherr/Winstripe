@@ -86,6 +86,7 @@ final class WindowTracker {
         for app in apps {
             let pid = app.processIdentifier
             let axApp = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(axApp, 0.2)
             var value: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
                   let windows = value as? [AXUIElement] else { continue }
@@ -181,6 +182,7 @@ final class WindowTracker {
     nonisolated private static func focusedWindowID(frontmostPID: pid_t?) -> CGWindowID? {
         guard let pid = frontmostPID else { return nil }
         let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
               let value else { return nil }
