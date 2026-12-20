@@ -528,7 +528,8 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
             if discordIsFrontmost {
                 windowPreview.hide()
                 if startMenu.isOpen { startMenu.close() }
-                panel.orderOut(nil)
+                panel.alphaValue = 0
+                panel.ignoresMouseEvents = true
                 orbPanel?.orderOut(nil)
             } else {
                 applySpaceVisibility()
@@ -703,12 +704,20 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     }
 
     private func applySpaceVisibility() {
-        if fullscreenReveal.isHidden || discordIsFrontmost {
+        if discordIsFrontmost {
+            // Keep the panel ordered front on every Space, just invisible,
+            // so swiping away from Discord restores it with the Space
+            // animation instead of after it.
+            panel.alphaValue = 0
+            panel.ignoresMouseEvents = true
+            orbPanel?.orderOut(nil)
+        } else if fullscreenReveal.isHidden {
             panel.orderOut(nil)
             orbPanel?.orderOut(nil)
         } else {
             panel.setFrame(frame(hidden: desktopBarHidden), display: false)
             panel.alphaValue = desktopBarHidden ? 0 : 1
+            panel.ignoresMouseEvents = desktopBarHidden
             if desktopBarHidden { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
             updateOrbPanel()
         }
@@ -934,13 +943,14 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     private func healBarVisibility() {
         guard panelStorage != nil, !SnapshotFixture.isActive else { return }
         if discordIsFrontmost {
-            if panel.isVisible { panel.orderOut(nil) }
+            if panel.alphaValue != 0 { panel.alphaValue = 0; panel.ignoresMouseEvents = true }
             if orbPanel?.isVisible == true { orbPanel?.orderOut(nil) }
         } else if store.current.locked, !store.current.autoHide, !desktopBarHidden,
-                  !fullscreenReveal.isHidden, !panel.isVisible {
+                  !fullscreenReveal.isHidden, (!panel.isVisible || panel.alphaValue != 1) {
             panel.setFrame(frame(hidden: false), display: false)
             panel.alphaValue = 1
-            panel.orderFrontRegardless()
+            panel.ignoresMouseEvents = false
+            if !panel.isVisible { panel.orderFrontRegardless() }
             updateOrbPanel()
         }
     }
