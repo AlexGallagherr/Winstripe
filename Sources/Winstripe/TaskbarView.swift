@@ -13,8 +13,11 @@ struct AppEntry: Equatable {
     var path: String? = nil
 
     static func == (a: AppEntry, b: AppEntry) -> Bool {
+        // Button identity only: window frame/title/minimized changes must not
+        // rebuild every task button on a Space switch. Fresh window data is
+        // still stored in the model for previews and clicks.
         a.pid == b.pid && a.name == b.name && a.badge == b.badge && a.windowCount == b.windowCount && a.isHidden == b.isHidden &&
-            a.windows == b.windows
+            a.windows.map(\.id) == b.windows.map(\.id)
     }
 }
 
