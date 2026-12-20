@@ -806,7 +806,11 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         }
         let now = Date()
         clampRecords = clampRecords.filter { now.timeIntervalSince($0.value.lastAttempt) < 120 }
-        for (pid, windows) in trackedWindows where pid != getpid() {
+        // Only the frontmost app: AX calls to every tracked app on each
+        // Space swipe blocked the main thread for seconds. Other windows
+        // clamp when their app is visited.
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        for (pid, windows) in trackedWindows where pid != getpid() && pid == frontPID {
             for window in windows where !window.minimized && !fullscreenIDs.contains(window.id) {
                 guard let element = window.element else { continue }
                 // Tracked frames can be a beat stale; decide on the live frame.
@@ -852,7 +856,9 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     /// ever arrives to retrigger the clamp.
     private func applyClamp(_ target: CGRect, from frame: CGRect, to element: AXUIElement,
                             pid: pid_t, windowID: CGWindowID, attempt: Int = 0) {
+        AXUIElementSetMessagingTimeout(element, 0.15)
         let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.15)
         _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         let wasFullscreen = Self.axBool(element, "AXFullScreen")
         var sizeSettable = DarwinBoolean(false)
