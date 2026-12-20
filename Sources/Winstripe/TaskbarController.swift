@@ -521,10 +521,14 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
             hiddenByShowDesktop.removeAll { $0.processIdentifier == app.processIdentifier }
         }
         if note.name == NSWorkspace.activeSpaceDidChangeNotification {
-            scheduleFullscreenChecks()
+            // Bar first, heavy work later: fullscreen detection, app refresh
+            // and AX clamping on the swipe path made the bar take seconds
+            // to appear on the new Space.
             healBarVisibility()
+            deferWorkspaceRefresh()
+            return
         } else if note.name == NSWorkspace.didActivateApplicationNotification {
-            updateFullscreenVisibility()
+            healBarVisibility()
             if discordIsFrontmost {
                 windowPreview.hide()
                 if startMenu.isOpen { startMenu.close() }
@@ -535,9 +539,25 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
                 applySpaceVisibility()
             }
         }
-        windowTracker.refreshSoon()
-        refreshApps()
-        scheduleWindowClamp()
+        deferWorkspaceRefresh()
+    }
+
+    private var workspaceRefreshGeneration = 0
+    /// Coalesce the expensive refresh (window list, AX tracker, clamp)
+    /// to 0.6s after the last app/Space switch, off the swipe animation.
+    private func deferWorkspaceRefresh() {
+        workspaceRefreshGeneration += 1
+        let generation = workspaceRefreshGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            Task { @MainActor in
+                guard let self, generation == self.workspaceRefreshGeneration, !self.isStopped else { return }
+                self.updateFullscreenVisibility()
+                self.healBarVisibility()
+                self.windowTracker.refreshSoon()
+                self.refreshApps()
+                self.scheduleWindowClamp()
+            }
+        }
     }
 
     @objc private func settingsChanged() {
