@@ -884,9 +884,9 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         let path = "/tmp/winstripe-clamp.log"
         let line = "\(Date()) \(message)\n"
         if let handle = FileHandle(forWritingAtPath: path) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data(line.utf8))
+            defer { handle.closeFile() }
+            handle.seekToEndOfFile()
+            handle.write(Data(line.utf8))
         } else {
             try? line.write(toFile: path, atomically: true, encoding: .utf8)
         }
@@ -926,6 +926,19 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
 
     @objc private func statusTick() {
         updateFullscreenVisibility()
+        // Self-heal visibility every tick: hide only for Discord, otherwise
+        // locked with Auto-hide off always shows, whatever Space/app switch
+        // path hid it.
+        if panelStorage != nil, !SnapshotFixture.isActive {
+            if discordIsFrontmost {
+                panel.orderOut(nil)
+                orbPanel?.orderOut(nil)
+            } else if store.current.locked, !store.current.autoHide, !desktopBarHidden {
+                panel.setFrame(frame(hidden: false), display: false)
+                panel.alphaValue = 1
+                if !panel.isVisible { panel.orderFrontRegardless() }
+            }
+        }
         let s = store.current
         var needsReload = false
         let shouldFetchBadges = s.showBadges || s.collapseTrayIcons || !s.trayApps.isEmpty
