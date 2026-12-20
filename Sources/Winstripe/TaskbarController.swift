@@ -240,11 +240,21 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         view.layoutSubtreeIfNeeded()
         panel.display()
         windowTracker.start { [weak self] windows, focused in
-            self?.trackedWindows = windows
-            self?.focusedWindowID = focused
-            self?.updateFullscreenVisibility()
-            self?.refreshApps()
-            self?.scheduleWindowClamp()
+            guard let self else { return }
+            self.trackedWindows = windows
+            self.focusedWindowID = focused
+            // Right after a Space/app switch the tracker fires too; running
+            // the full refresh then put the heavy work back on the swipe
+            // path v10 deferred. Coalesce into the deferred refresh during
+            // that window, stay immediate otherwise so drag clamping is snappy.
+            if Date().timeIntervalSince(self.lastWorkspaceSwitch) < 1 {
+                self.healBarVisibility()
+                self.deferWorkspaceRefresh()
+            } else {
+                self.updateFullscreenVisibility()
+                self.refreshApps()
+                self.scheduleWindowClamp()
+            }
         }
         if !fullscreenReveal.isHidden, !discordIsFrontmost { panel.orderFrontRegardless() }
         debugLog("Winstripe started")
@@ -520,6 +530,10 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
             hiddenByShowDesktop.removeAll { $0.processIdentifier == app.processIdentifier }
         }
+        if note.name == NSWorkspace.activeSpaceDidChangeNotification
+            || note.name == NSWorkspace.didActivateApplicationNotification {
+            lastWorkspaceSwitch = Date()
+        }
         if note.name == NSWorkspace.activeSpaceDidChangeNotification {
             // Bar first, heavy work later: fullscreen detection, app refresh
             // and AX clamping on the swipe path made the bar take seconds
@@ -543,6 +557,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
     }
 
     private var workspaceRefreshGeneration = 0
+    private var lastWorkspaceSwitch = Date.distantPast
     /// Coalesce the expensive refresh (window list, AX tracker, clamp)
     /// to 0.6s after the last app/Space switch, off the swipe animation.
     private func deferWorkspaceRefresh() {

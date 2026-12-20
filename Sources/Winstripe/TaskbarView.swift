@@ -349,6 +349,14 @@ final class TaskbarView: NSView {
         vistaDesktop.toolTip = L.t("Show Desktop", lang)
         style(vistaDesktop)
         acrylic.isHidden = theme.layoutStyle.material != "acrylic"
+        // Honour the theme's material appearance: a light theme must render
+        // its acrylic light even when macOS is in dark mode, otherwise the
+        // bar stays dark under the theme's dark text.
+        switch theme.layoutStyle.acrylicAppearance {
+        case "light": acrylic.appearance = NSAppearance(named: .aqua)
+        case "dark": acrylic.appearance = NSAppearance(named: .darkAqua)
+        default: acrylic.appearance = nil
+        }
         acrylic.snapshotFill = theme.layoutStyle.acrylicColor.resolve(settings: settings)
         acrylic.separatorColor = theme.layoutStyle.acrylicEdge.color.resolve(settings: settings)
         acrylic.separatorWidth = theme.layoutStyle.acrylicEdge.width

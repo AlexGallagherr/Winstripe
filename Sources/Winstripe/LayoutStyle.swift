@@ -157,6 +157,7 @@ struct LayoutStyle {
     let barStops: [ThemeColor]
     let barAngle, barVerticalAngleOffset: CGFloat
     let acrylicColor: ThemeColor
+    let acrylicAppearance: String
     let acrylicEdge: Edge
     let usesSettingColor: Bool
     let glass: Glass
@@ -340,6 +341,7 @@ struct LayoutStyle {
         barAngle = n("bar.material.angle")
         barVerticalAngleOffset = n("bar.material.params.verticalAngleOffset")
         acrylicColor = color("bar.material.snapshotFallback")
+        acrylicAppearance = s("bar.material.appearance", "system")
         let edge = resolved.config.bar.edge["all"]?.first
         acrylicEdge = Edge(color: (try? ThemeColor.parse(edge?.color ?? .string("system:clear"), palette: resolved.config.palette)) ?? .system("clear"),
                            width: CGFloat(edge?.width ?? 0))
