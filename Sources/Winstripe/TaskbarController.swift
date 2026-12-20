@@ -478,6 +478,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
             app.isHidden == false && pids.contains(app.processIdentifier) ? app.processIdentifier : nil
         }
         guard force || newApps != apps || newActive != activePID || focusedWindowID != activeWindowID else { return }
+        let appsChanged = force || newApps != apps
         apps = newApps
         activePID = newActive
         activeWindowID = focusedWindowID
@@ -486,7 +487,7 @@ final class TaskbarController: NSObject, TaskbarViewDelegate {
         view.taskOrder = pinStore.taskOrder
         view.activePID = activePID
         view.activeWindowID = focusedWindowID
-        view.reload()
+        if appsChanged { view.reload() } else { view.updateActiveOnly() }
         prewarmAeroIconColors()
     }
 

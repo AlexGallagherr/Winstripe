@@ -165,6 +165,16 @@ final class TaskbarView: NSView {
         if theme.layoutStyle.forcedSmoothing { b.smoothing = true }
     }
 
+    /// Buttons stay loaded across Space/app switches; only the active
+    /// highlight moves. Rebuilding every button/icon per switch was the lag.
+    func updateActiveOnly() {
+        for (button, entry) in zip(taskButtons, taskButtonEntries) {
+            button.isOn = entry.1 == nil ? entry.0 == activePID
+                : (entry.0 == activePID && entry.1 == activeWindowID)
+            button.needsDisplay = true
+        }
+    }
+
     /// Rebuilds all child buttons from the current model.
     func reload() {
         clearDrag()
